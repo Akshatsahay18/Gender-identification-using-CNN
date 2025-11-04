@@ -1,0 +1,210 @@
+# =========================== IMPORTS ===========================
+# Standard libs
+import os, zipfile                           # File path ops and unzipping archives
+import cv2                                   # OpenCV for image I/O and preprocessing
+import numpy as np                            # Numerical arrays/tensors
+import matplotlib.pyplot as plt               # Plotting training curves
+
+# Deep learning (TensorFlow + Keras high-level APIs)
+import tensorflow as tf
+from tensorflow.keras import layers, models, optimizers
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+
+# ====================== KAGGLE SETUP (IN COLAB) ======================
+# In Google Colab, this opens a file picker so you can upload kaggle.json (your API key)
+from google.colab import files
+files.upload()  # ➜ Select kaggle.json from your local machine
+
+# Create Kaggle config directory, move the key there, and restrict file permissions.
+# (Kaggle CLI requires chmod 600 for security.)
+!mkdir -p ~/.kaggle
+!mv kaggle.json ~/.kaggle/
+!chmod 600 ~/.kaggle/kaggle.json
+
+# Download the dataset zip using Kaggle CLI (requires the key above).
+!kaggle datasets download -d gpiosenka/gender-classification-from-an-image
+
+# Unzip the downloaded dataset into a folder named 'gender_data'
+with zipfile.ZipFile('gender-classification-from-an-image.zip', 'r') as zip_ref:
+    zip_ref.extractall('gender_data')
+
+# ======================== DATA PREPROCESSING =========================
+# Define common image size and batch size for generators
+IMG_HEIGHT, IMG_WIDTH, BATCH_SIZE = 128, 128, 32
+
+# Data augmentation for training: improves generalization and reduces overfitting
+train_datagen = ImageDataGenerator(
+    rescale=1./255,           # Normalize pixel values from [0,255] → [0,1]
+    rotation_range=15,        # Random rotations (±15°)
+    width_shift_range=0.1,    # Horizontal shift up to 10%
+    height_shift_range=0.1,   # Vertical shift up to 10%
+    zoom_range=0.1,           # Random zoom in/out up to 10%
+    horizontal_flip=True      # Random horizontal flip
+)
+
+# For validation/test: only rescale (no augmentation) for an honest evaluation
+test_datagen = ImageDataGenerator(rescale=1./255)
+
+# Flow training images from directory structure. Keras infers labels from subfolder names.
+# Expected structure:
+# gender_data/Training/{male,female}/...images...
+train_generator = train_datagen.flow_from_directory(
+    'gender_data/Training/',                 # Root folder for training images
+    target_size=(IMG_HEIGHT, IMG_WIDTH),     # Resize all images to 128x128
+    batch_size=BATCH_SIZE,                   # Number of images per batch
+    class_mode='binary'                      # Binary labels (0/1) for Male/Female
+)
+
+# Flow validation images similarly
+# gender_data/Validation/{male,female}/...images...
+val_generator = test_datagen.flow_from_directory(
+    'gender_data/Validation/',
+    target_size=(IMG_HEIGHT, IMG_WIDTH),
+    batch_size=BATCH_SIZE,
+    class_mode='binary'
+)
+
+# Optional (but helpful): print the class mapping to verify which class is 0/1
+print("Class indices (folder → label):", train_generator.class_indices)
+
+# ========================== MODEL BUILDING ===========================
+# Build a compact CNN using Keras Sequential API
+model = models.Sequential([
+    # Block 1
+    layers.Conv2D(32, (3,3), activation='relu', input_shape=(IMG_HEIGHT, IMG_WIDTH, 3)),
+    # ↑ Learns 32 convolutional filters (3x3) on RGB input; outputs feature maps.
+    layers.BatchNormalization(),              # Stabilizes/accelerates training
+    layers.MaxPooling2D(2,2),                # Downsample by factor of 2
+
+    # Block 2
+    layers.Conv2D(64, (3,3), activation='relu'),
+    layers.BatchNormalization(),
+    layers.MaxPooling2D(2,2),
+
+    # Block 3
+    layers.Conv2D(128, (3,3), activation='relu'),
+    layers.BatchNormalization(),
+    layers.MaxPooling2D(2,2),
+
+    # Classification head
+    layers.Flatten(),                        # Flatten feature maps → 1D vector
+    layers.Dense(128, activation='relu'),    # Fully connected layer
+    layers.Dropout(0.5),                     # Drop 50% units during training (regularization)
+    layers.Dense(1, activation='sigmoid')    # Output ∈ (0,1): probability of the positive class
+])
+
+# Compile the model: optimizer, loss, and metrics
+model.compile(
+    optimizer=optimizers.Adam(learning_rate=1e-4),  # Adam with conservative LR
+    loss='binary_crossentropy',                     # Suitable for binary classification
+    metrics=['accuracy']                            # Track accuracy during training/validation
+)
+
+# Print layer-wise summary: shapes, params, etc.
+model.summary()
+
+# ============================ TRAINING ===============================
+# Train the model for 15 epochs; use validation data each epoch to monitor generalization
+history = model.fit(
+    train_generator,
+    epochs=15,
+    validation_data=val_generator
+)
+
+# ===================== VISUALIZE TRAINING CURVES =====================
+# Plot training vs validation accuracy and loss over epochs to diagnose learning behavior
+plt.figure(figsize=(12,5))
+
+# Accuracy plot
+plt.subplot(1,2,1)
+plt.plot(history.history['accuracy'], label='Train Accuracy')
+plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
+plt.title('Accuracy')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.legend()
+plt.grid()
+
+# Loss plot
+plt.subplot(1,2,2)
+plt.plot(history.history['loss'], label='Train Loss')
+plt.plot(history.history['val_loss'], label='Validation Loss')
+plt.title('Loss')
+plt.xlabel('Epoch')
+plt.ylabel('Binary Cross-Entropy')
+plt.legend()
+plt.grid()
+
+plt.show()
+
+# ============================ SAVE MODEL =============================
+# Save trained weights and architecture together for later reuse/inference
+model.save('gender_cnn_model.h5')
+print("✅ Model saved as gender_cnn_model.h5")
+
+# ============================= EVALUATION ============================
+# Create a test generator (no augmentation, only rescaling)
+# gender_data/Testing/{male,female}/...images...
+test_generator = test_datagen.flow_from_directory(
+    'gender_data/Testing/',
+    target_size=(IMG_HEIGHT, IMG_WIDTH),
+    batch_size=BATCH_SIZE,
+    class_mode='binary'
+)
+
+# Evaluate on unseen test set to estimate final generalization performance
+test_loss, test_acc = model.evaluate(test_generator)
+print(f"✅ Test Accuracy: {test_acc*100:.2f}%")
+
+# ========================= PREDICTION FUNCTION =======================
+# Reload the saved model (demonstrates persistence; also useful in a new session)
+from tensorflow.keras.models import load_model
+model = load_model('gender_cnn_model.h5')
+
+def predict_gender(image_path: str):
+    """
+    Loads a single image from `image_path`, applies the same preprocessing as training (resize + rescale),
+    performs inference, prints/plots the predicted label (Male/Female) and a confidence score.
+
+    NOTE: The 'confidence' here is the raw sigmoid probability for the positive class (label 1).
+    Make sure it aligns with `train_generator.class_indices` mapping printed earlier.
+    """
+    # Read the image from disk (OpenCV loads as BGR by default)
+    img_bgr = cv2.imread(image_path)
+    if img_bgr is None:
+        raise FileNotFoundError(f"Could not read image at: {image_path}")
+
+    # Convert BGR → RGB for consistency with matplotlib display and typical model expectations
+    img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
+    # Resize to model input size and scale to [0,1]
+    img = cv2.resize(img, (IMG_WIDTH, IMG_HEIGHT)) / 255.0
+
+    # Add batch dimension: (H, W, C) → (1, H, W, C)
+    img_batch = np.expand_dims(img, axis=0)
+
+    # Predict probability for the positive class (label 1)
+    pred_prob = model.predict(img_batch, verbose=0)[0][0]
+
+    # IMPORTANT:
+    # Your label mapping depends on folder→label indices.
+    # If train_generator.class_indices == {'female': 1, 'male': 0}, then:
+    #   pred_prob = P(female)
+    #   label = 'Female' if pred_prob > 0.5 else 'Male'
+    # If it is {'female': 0, 'male': 1}, then pred_prob = P(male), and the mapping flips.
+    # The code below assumes 'female' == 1 (common in some datasets). Adjust if needed.
+
+    label = 'Female' if pred_prob > 0.5 else 'Male'
+    confidence = pred_prob if label == 'Female' else (1 - pred_prob)
+
+    print(f'Prediction: {label} (Confidence: {confidence:.3f})')
+
+    # Show the original image with predicted label
+    plt.imshow(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+    plt.title(f'Predicted: {label}')
+    plt.axis('off')
+    plt.show()
+
+# ============================= EXAMPLE ===============================
+# Example single-image prediction (ensure this path exists in your runtime)
+# predict_gender('gender_data/Testing/male/male_0001.jpg')
